@@ -3,6 +3,12 @@
 Convert OpenLDAP `ldapsearch` LDIF output into `pyldapsearch` flat-text output
 so it can be ingested by `bofhound`.
 
+## Why
+
+`ldapsearch` is typically much faster than Python-based LDAP dump tooling on
+very large domains. This converter lets you keep `ldapsearch` speed while still
+feeding `bofhound` with `pyldapsearch`-compatible logs.
+
 ## Quick Start
 
 1. Dump the domain partition:
