@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
+venv/
+
+# Editor/OS files
+.vscode/
+.idea/
+.DS_Store
+
+# Common output/artifacts
+*.log
+*.ldif
+*.out
+*.tmp
+
