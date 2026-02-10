@@ -39,3 +39,7 @@ Feed `ACME-PARSED.log` to `bofhound` the same way you would use real
   like valid `pyldapsearch` flat-text output. Otherwise it refuses to append to
   avoid corrupting an unrelated file (for example, a raw LDIF dump).
 - LDIF line continuations (RFC 2849) are supported.
+- Some AD CS-related binary attributes (`cACertificate`, `authorityRevocationList`,
+  `certificateRevocationList`) are expected to contain DER blobs. If a dump
+  contains empty/malformed values, the converter drops those specific values to
+  prevent `bofhound` crashes during ASN.1 parsing.

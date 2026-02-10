@@ -15,6 +15,7 @@ import argparse
 import base64
 import os
 import re
+import ssl
 import sys
 import uuid
 from typing import Dict, List, Optional, TextIO, Tuple
@@ -73,6 +74,16 @@ _IGNORE_ATTRS_LC = {"usercertificate"}
 _SID_ATTRS_LC = {"objectsid", "securityidentifier"}
 _RETRIEVED_LINE_RE = re.compile(rb"^Retrieved ([0-9]+) results total$")
 
+# Certain AD CS-related LDAP attributes contain DER-encoded blobs. If these are
+# empty or malformed (seen in some ldapsearch dumps), bofhound may crash when it
+# tries to parse them. We conservatively drop values that don't look like DER.
+_DER_BLOB_ATTRS_LC = {
+    "cacertificate",
+    "authorityrevocationlist",
+    "certificaterevocationlist",
+}
+_X509_CERT_ATTRS_LC = {"cacertificate"}
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -97,6 +108,82 @@ def _guid_le_to_str(raw: bytes) -> str:
 def _comma_join(values: List[str]) -> str:
     """Join multivalued LDAP attributes with comma+space."""
     return ", ".join(values)
+
+
+def _looks_like_der_sequence(raw: bytes) -> bool:
+    """
+    Very small DER sanity check: validate that `raw` starts with a SEQUENCE and
+    that the length encoding is consistent with the available bytes.
+
+    This is intentionally minimal and dependency-free (stdlib only).
+    """
+    if len(raw) < 2:
+        return False
+
+    # SEQUENCE tag
+    if raw[0] != 0x30:
+        return False
+
+    length_octet = raw[1]
+
+    # Short form length
+    if length_octet < 0x80:
+        total_len = 2 + length_octet
+        return total_len <= len(raw) and total_len >= 4
+
+    # Long form length
+    num_len_bytes = length_octet & 0x7F
+    if num_len_bytes == 0 or num_len_bytes > 4:
+        return False
+    if len(raw) < 2 + num_len_bytes:
+        return False
+
+    length = int.from_bytes(raw[2 : 2 + num_len_bytes], "big")
+    total_len = 2 + num_len_bytes + length
+    return total_len <= len(raw) and total_len >= 8
+
+
+def _is_valid_der_x509_certificate(raw: bytes) -> bool:
+    """
+    Best-effort validation that `raw` is a DER-encoded X.509 certificate.
+
+    We use `ssl.DER_cert_to_PEM_cert()` (OpenSSL) when available since it will
+    reject non-certificate ASN.1 blobs that still pass a generic DER check.
+    """
+    if not _looks_like_der_sequence(raw):
+        return False
+    try:
+        ssl.DER_cert_to_PEM_cert(raw)
+        return True
+    except Exception:
+        return False
+
+
+def _filter_invalid_der_b64_values(attr_lc: str, b64_values: List[str]) -> List[str]:
+    """
+    Drop base64 values that don't decode into plausible DER blobs for attributes
+    that bofhound parses as ASN.1.
+    """
+    if attr_lc not in _DER_BLOB_ATTRS_LC:
+        return b64_values
+
+    filtered: List[str] = []
+    for b64 in b64_values:
+        try:
+            raw = base64.b64decode(b64, validate=True)
+        except Exception:
+            continue
+
+        if attr_lc in _X509_CERT_ATTRS_LC:
+            if not _is_valid_der_x509_certificate(raw):
+                continue
+        else:
+            if not _looks_like_der_sequence(raw):
+                continue
+
+        filtered.append(b64)
+
+    return filtered
 
 
 # ---------------------------------------------------------------------------
@@ -207,6 +294,10 @@ def _format_attribute(attr: str, values: List[Tuple[str, bool]]) -> Optional[str
                         out_vals.append(val_str)
                     else:
                         out_vals.append(base64.b64encode(val_str.encode("utf-8")).decode("utf-8"))
+
+                out_vals = _filter_invalid_der_b64_values(attr_lc, out_vals)
+                if not out_vals:
+                    return None
                 return _comma_join(out_vals)
 
             # Non-base64 multivalued: join decoded UTF-8 strings. If any value
@@ -225,8 +316,12 @@ def _format_attribute(attr: str, values: List[Tuple[str, bool]]) -> Optional[str
 
         if attr_lc in _BASE64_ATTRS_LC:
             if is_b64:
-                return val_str
-            return base64.b64encode(val_str.encode("utf-8")).decode("utf-8")
+                out_val = val_str
+            else:
+                out_val = base64.b64encode(val_str.encode("utf-8")).decode("utf-8")
+
+            out_vals = _filter_invalid_der_b64_values(attr_lc, [out_val])
+            return out_vals[0] if out_vals else None
 
         if attr_lc in _UUID_LE_ATTRS_LC:
             if not is_b64:
